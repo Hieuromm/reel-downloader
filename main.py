@@ -1,4 +1,4 @@
-import os, re, hmac, logging, tempfile, subprocess, asyncio
+import os, re, hmac, logging, tempfile, subprocess, asyncio, json, uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
@@ -41,9 +41,32 @@ def telegram(method, data=None, files=None):
 def notify(chat, text):
     telegram('sendMessage', {'chat_id':chat,'text':text,'disable_web_page_preview':'true'})
 
-def send(chat,path,label):
+def copy_keyboard(job):
+    return json.dumps({'inline_keyboard': [[{'text': '📋 Copy Text', 'callback_data': 'copy:' + job}]]}, ensure_ascii=False)
+
+def send(chat,path,label,job):
     with path.open('rb') as f:
-        telegram('sendDocument',{'chat_id':chat,'caption':label}, {'document':(path.name,f)})
+        telegram('sendDocument',{'chat_id':chat,'caption':label,'reply_markup':copy_keyboard(job)}, {'document':(path.name,f)})
+
+def handle_copy(query):
+    if query.get('from', {}).get('id') != OWNER:
+        return
+    msg = query.get('message') or {}
+    match = re.fullmatch(r'copy:([0-9a-f]{32})', query.get('data') or '')
+    if (not match or msg.get('chat', {}).get('id') != OWNER or msg.get('chat', {}).get('type') != 'private'
+            or (msg.get('document') or {}).get('file_name') != '03_Original_Caption.txt'
+            or not re.search(r'\bReelID:' + match.group(1) + r'\b', msg.get('caption') or '')):
+        telegram('answerCallbackQuery', {'callback_query_id':query['id'], 'text':'Không tìm thấy caption.'})
+        return
+    job = match.group(1)
+    try:
+        # A fresh marker makes repeated presses generate a new message edit.
+        telegram('editMessageCaption', {'chat_id':OWNER, 'message_id':msg['message_id'],
+            'caption':f'Caption gốc | ReelID:{job} | Copy:{uuid.uuid4().hex}', 'reply_markup':copy_keyboard(job)})
+    except Exception:
+        telegram('answerCallbackQuery', {'callback_query_id':query['id'], 'text':'Không gửi được yêu cầu sao chép. Thử lại.'})
+        raise
+    telegram('answerCallbackQuery', {'callback_query_id':query['id'], 'text':'Đã gửi yêu cầu copy tới receiver Windows.'})
 
 def run_ffmpeg(*args):
     subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y',*map(str,args)],check=True,timeout=120,capture_output=True)
@@ -66,35 +89,16 @@ def download(url, folder):
     caption.write_text(description if isinstance(description,str) and description.strip() else '[Không lấy được caption gốc từ Facebook.]',encoding='utf-8')
     return video,image,caption
 
-def split_caption(text, limit=4000):
-    # Count UTF-16 units conservatively, including emoji.
-    start = 0
-    while start < len(text):
-        end = start
-        units = 0
-        while end < len(text):
-            size = 2 if ord(text[end]) > 0xFFFF else 1
-            if units + size > limit:
-                break
-            units += size
-            end += 1
-        if end < len(text):
-            boundary = text.rfind('\n', start, end)
-            if boundary > start:
-                end = boundary + 1
-        yield text[start:end]
-        start = end
-
 def process(chat,url):
+    import uuid
+    job = uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix='reel-') as tmp:
-        paths=download(url,Path(tmp))
-        video, image, caption = paths
+        video, image, caption = download(url,Path(tmp))
         with video.open('rb') as f:
-            telegram('sendVideo', {'chat_id':chat,'caption':'Video Reel','supports_streaming':'true'}, {'video':(video.name,f)})
+            telegram('sendVideo', {'chat_id':chat,'caption':f'Video Reel | ReelID:{job}','supports_streaming':'true'}, {'video':(video.name,f)})
         with image.open('rb') as f:
-            telegram('sendPhoto', {'chat_id':chat}, {'photo':(image.name,f)})
-        for part in split_caption(caption.read_text(encoding='utf-8')):
-            notify(chat, part)
+            telegram('sendPhoto', {'chat_id':chat,'caption':f'Ảnh mở đầu 0:00 | ReelID:{job}'}, {'photo':(image.name,f)})
+        send(chat,caption,f'Caption gốc | ReelID:{job}',job)
 
 async def worker():
     while True:
@@ -109,7 +113,7 @@ async def worker():
 @asynccontextmanager
 async def lifespan(app):
     if not PUBLIC.startswith('https://'): raise RuntimeError('Missing public HTTPS URL')
-    await asyncio.to_thread(telegram,'setWebhook',{'url':PUBLIC+'/webhook','secret_token':SECRET,'allowed_updates':'["message"]','max_connections':2})
+    await asyncio.to_thread(telegram,'setWebhook',{'url':PUBLIC+'/webhook','secret_token':SECRET,'allowed_updates':'["message","callback_query"]','max_connections':2})
     logging.info('Webhook registered')
     task=asyncio.create_task(worker())
     try: yield
@@ -126,6 +130,9 @@ async def health_head(): return ''
 async def webhook(request:Request):
     if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),SECRET): raise HTTPException(403)
     update=await request.json()
+    if update.get('callback_query'):
+        await asyncio.to_thread(handle_copy, update['callback_query'])
+        return {'ok':True}
     msg=update.get('message') or {}
     if msg.get('from',{}).get('id')!=OWNER or msg.get('chat',{}).get('type')!='private': return {'ok':True}
     uid=update.get('update_id')

@@ -39,7 +39,7 @@ def telegram(method, data=None, files=None):
     return response.json()['result']
 
 def notify(chat, text):
-    telegram('sendMessage', {'chat_id':chat,'text':text})
+    telegram('sendMessage', {'chat_id':chat,'text':text,'disable_web_page_preview':'true'})
 
 def send(chat,path,label):
     with path.open('rb') as f:
@@ -89,7 +89,8 @@ def process(chat,url):
     with tempfile.TemporaryDirectory(prefix='reel-') as tmp:
         paths=download(url,Path(tmp))
         video, image, caption = paths
-        send(chat, video, 'Video Reel')
+        with video.open('rb') as f:
+            telegram('sendVideo', {'chat_id':chat,'caption':'Video Reel','supports_streaming':'true'}, {'video':(video.name,f)})
         with image.open('rb') as f:
             telegram('sendPhoto', {'chat_id':chat}, {'photo':(image.name,f)})
         for part in split_caption(caption.read_text(encoding='utf-8')):
@@ -117,6 +118,9 @@ async def lifespan(app):
 app=FastAPI(lifespan=lifespan)
 @app.get('/',response_class=PlainTextResponse)
 async def health(): return 'OK'
+
+@app.head('/', response_class=PlainTextResponse)
+async def health_head(): return ''
 
 @app.post('/webhook')
 async def webhook(request:Request):

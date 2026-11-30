@@ -66,10 +66,34 @@ def download(url, folder):
     caption.write_text(description if isinstance(description,str) and description.strip() else '[Không lấy được caption gốc từ Facebook.]',encoding='utf-8')
     return video,image,caption
 
+def split_caption(text, limit=4000):
+    # Count UTF-16 units conservatively, including emoji.
+    start = 0
+    while start < len(text):
+        end = start
+        units = 0
+        while end < len(text):
+            size = 2 if ord(text[end]) > 0xFFFF else 1
+            if units + size > limit:
+                break
+            units += size
+            end += 1
+        if end < len(text):
+            boundary = text.rfind('\n', start, end)
+            if boundary > start:
+                end = boundary + 1
+        yield text[start:end]
+        start = end
+
 def process(chat,url):
     with tempfile.TemporaryDirectory(prefix='reel-') as tmp:
         paths=download(url,Path(tmp))
-        for path,label in zip(paths,['Video Reel','Ảnh mở đầu 0:00','Caption gốc']): send(chat,path,label)
+        video, image, caption = paths
+        send(chat, video, 'Video Reel')
+        with image.open('rb') as f:
+            telegram('sendPhoto', {'chat_id':chat}, {'photo':(image.name,f)})
+        for part in split_caption(caption.read_text(encoding='utf-8')):
+            notify(chat, part)
 
 async def worker():
     while True:
